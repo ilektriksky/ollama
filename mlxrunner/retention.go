@@ -161,10 +161,10 @@ func trimHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, memor
 		mlx.ClearCache()
 		pressure = max(0, pressure-pool)
 	}
-	guardCheckpoint := !shortfall
+	guardCheckpoints := !shortfall
 	// Rising host compression asks each runner to yield cold owned history.
 	// This is bounded feedback, not a prediction of which process caused pressure.
-	reclaimed := reclaimColdHistory(caches, idle, pressure, preferred, guardCheckpoint)
+	reclaimed := reclaimColdHistory(caches, idle, pressure, preferred, guardCheckpoints)
 	active, pool = int64(mlx.ActiveMemory()), int64(mlx.CacheMemory())
 	// Keep this physical-headroom baseline fixed: evicted buffers enter the
 	// allocator pool until ClearCache below. Only usage and the copy reserve vary.
@@ -174,7 +174,7 @@ func trimHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, memor
 		// Stop reserving room to copy those buffers before choosing another victim.
 		copyBytes = idleCopyBytes(idle)
 		target = physicalHistoryLimit(memory, storageBefore, active, pool, reserve+copyBytes)
-		if int64(mlx.ActiveMemory())+pendingHistoryBytes(caches) <= target || !evictColdHistory(caches, idle, preferred, guardCheckpoint) {
+		if int64(mlx.ActiveMemory())+pendingHistoryBytes(caches) <= target || !evictColdHistory(caches, idle, preferred, guardCheckpoints) {
 			break
 		}
 		changed = true

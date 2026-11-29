@@ -65,10 +65,19 @@ type prefixCache struct {
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.
 type pendingSnapshot struct {
-	offset int
-	user   bool
-	branch bool // generation branch capture eligible for checkpoint protection
+	offset   int
+	user     bool
+	branch   bool // generation branch capture eligible for checkpoint protection
+	periodic periodicCapture
 }
+
+type periodicCapture uint8
+
+const (
+	periodicCaptureNone periodicCapture = iota
+	periodicCaptureLater
+	periodicCaptureFirst // takes precedence when scheduled offsets coalesce
+)
 
 // cacheSession manages caches for one generation or scoring run.
 // Generation appends generated tokens to outputs; both paths defer close
@@ -538,6 +547,10 @@ func (s *cacheSession) attachPrefillSnapshots() {
 		if p.user {
 			frontier.user = true
 		}
+		if p.periodic != periodicCaptureNone && frontier.endOffset == p.offset &&
+			slices.ContainsFunc(rows[i], func(snap cache.Snapshot) bool { return snap != nil }) {
+			frontier.periodic = max(frontier.periodic, p.periodic)
+		}
 		s.attachCapturedSnapshots(frontier, rows[i])
 		if p.branch {
 			c.protectCheckpoint(frontier)
@@ -772,11 +785,11 @@ func (s *cacheSession) close() {
 
 // reclaimColdHistory responds to observed pressure with released owned storage.
 // Removing only a lazy snapshot's possible future copy does not repay pressure.
-func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int, guardCheckpoint bool) int64 {
+func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int, guardCheckpoints bool) int64 {
 	before := mlx.ActiveMemory()
 	changed := false
 	for int64(before-mlx.ActiveMemory()) < bytes {
-		owner, node, frontier := oldestColdHistory(caches, idle, preferred, guardCheckpoint)
+		owner, node, frontier := oldestColdHistory(caches, idle, preferred, guardCheckpoints)
 		// Compression feedback yields checkpoints, but only the physical
 		// headroom target may discard an idle slot's final restore point.
 		// Do not skip that frontier to evict a better incoming match instead.
@@ -813,7 +826,7 @@ func pendingHistoryBytes(caches []*prefixCache) int64 {
 // give up its frontier.
 // At the same incoming-match length, ordinary history precedes a protected
 // checkpoint, which can yield its recurrent state without a merge.
-func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, guardCheckpoint bool) (*prefixCache, *trieNode, bool) {
+func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, guardCheckpoints bool) (*prefixCache, *trieNode, bool) {
 	var owner *prefixCache
 	var oldest *trieNode
 	for _, c := range caches {
@@ -821,9 +834,9 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 			if n.parent == nil || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] {
 				return true
 			}
-			// Evicting an interior node merges away its own recurrent row or
-			// sheds it. Merging an unmarked parent keeps the child's row and marker.
-			if guardCheckpoint && c.guardsCheckpoint(n) {
+			// An interior victim loses its recurrent row. Merging its
+			// parent into it keeps the row and capture provenance.
+			if guardCheckpoints && (c.guardsCheckpoint(n) || c.guardsPeriodicCheckpoint(n)) {
 				return true
 			}
 			if len(n.children) > 1 && !n.protected {
@@ -864,7 +877,7 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 			continue
 		}
 		n := c.activePath[len(c.activePath)-1]
-		if len(n.children) != 0 || (guardCheckpoint && c.guardsCheckpoint(n)) {
+		if len(n.children) != 0 || (guardCheckpoints && (c.guardsCheckpoint(n) || c.guardsPeriodicCheckpoint(n))) {
 			continue
 		}
 		if oldest != nil {
@@ -880,8 +893,8 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 	return owner, oldest, idleSelected
 }
 
-func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, guardCheckpoint bool) bool {
-	owner, oldest, _ := oldestColdHistory(caches, idle, preferred, guardCheckpoint)
+func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, guardCheckpoints bool) bool {
+	owner, oldest, _ := oldestColdHistory(caches, idle, preferred, guardCheckpoints)
 	if oldest == nil {
 		return false
 	}
@@ -956,6 +969,7 @@ func (c *prefixCache) evictNode(node *trieNode) {
 		slog.Debug("evicting leaf", "offset", node.startOffset(), "tokens", len(node.tokens), "freed", mlx.PrettyBytes(int(node.snapshotBytes())))
 		removeNode(node, &c.pagedOutBytes)
 		node.protected = false
+		node.periodic = periodicCaptureNone
 	} else if len(node.children) == 1 {
 		// Interior node with one child: merge with child.
 		before := c.pagedOutBytes
