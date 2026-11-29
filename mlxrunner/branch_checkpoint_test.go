@@ -320,6 +320,61 @@ func newCheckpointTestEnv(t *testing.T, rowSize int) *testEnv {
 	return env
 }
 
+func newGuardedBranchCheckpoint(t *testing.T) (*prefixCache, *trieNode) {
+	t.Helper()
+	useFakeCheckpointCaches(t)
+	pc := newCheckpointTestEnv(t, 1<<20).pc
+	checkpoint := buildCheckpointChain(pc, seq(1, 16), []int{10, 16})[0]
+	pc.protectCheckpoint(checkpoint)
+	if !pc.guardsCheckpoint(checkpoint) {
+		t.Fatal("fixture requires a guarded interior checkpoint")
+	}
+	return pc, checkpoint
+}
+
+func TestStaticSnapshotLimitEvictsGuardedBranchCheckpoint(t *testing.T) {
+	pc, checkpoint := newGuardedBranchCheckpoint(t)
+	branchEnd := checkpoint.endOffset
+	pc.limitBytes = checkpoint.snapshotBytes()
+	pc.enforceEvictionPolicy()
+	if checkpoint.protected || nodeExistsAtOffset(pc.root, branchEnd) || pc.pagedOutBytes != pc.limitBytes {
+		t.Fatal("static snapshot limit did not evict the guarded checkpoint")
+	}
+}
+
+func TestPeerLookupConsumesDonorCheckpointGuard(t *testing.T) {
+	donor, checkpoint := newGuardedBranchCheckpoint(t)
+	destination := closeCheckpointCache(t, newRecurrentEnv().pc)
+	branchEnd := checkpoint.endOffset
+	incoming := append(seq(1, int32(branchEnd)), 99, 100)
+	session := destination.begin(incoming, nil, donor)
+	defer session.close()
+	if got := len(incoming) - len(session.remaining); got != branchEnd {
+		t.Fatalf("peer lookup restored %d tokens, want %d from the donor", got, branchEnd)
+	}
+	if donor.guardCheckpointUntilLookup || !checkpoint.protected {
+		t.Fatal("peer lookup should consume the donor's guard and leave its marker in place")
+	}
+}
+
+func TestUnrelatedLookupConsumesCheckpointGuard(t *testing.T) {
+	pc, checkpoint := newGuardedBranchCheckpoint(t)
+	branchEnd := checkpoint.endOffset
+	terminal := pc.activePath[len(pc.activePath)-1].endOffset
+	if got := lookupCheckpointPrefix(pc, []int32{99, 100}); got != 0 {
+		t.Fatalf("unrelated lookup unexpectedly restored %d tokens", got)
+	}
+	// Restore the active path without another lookup so only the miss can consume the guard.
+	path, end := findBestMatch(pc.root, pc.key(effectiveKeyTokens(seq(1, int32(terminal)), nil)))
+	pc.switchToPath(path, end)
+	if pc.minCacheOffset() != terminal || !checkpoint.protected {
+		t.Fatal("fixture did not restore the original path and marker")
+	}
+	if !evictColdHistory([]*prefixCache{pc}, nil, nil, true) || nodeExistsAtOffset(pc.root, branchEnd) {
+		t.Fatal("unrelated lookup did not make the checkpoint reclaimable")
+	}
+}
+
 // countRecurrentSnapshots counts nodes holding a recurrent row (layer 1).
 func countRecurrentSnapshots(pc *prefixCache) int {
 	rows := 0
@@ -481,7 +536,7 @@ func TestBranchCheckpointReclaimThroughVictimSelection(t *testing.T) {
 	evictUntilReleased := func(t *testing.T, pc *prefixCache, a *trieNode, preferred map[*trieNode]int) {
 		t.Helper()
 		for i := 0; i < 10 && a.protected; i++ {
-			if !evictColdHistory([]*prefixCache{pc}, nil, preferred) {
+			if !evictColdHistory([]*prefixCache{pc}, nil, preferred, false) {
 				break
 			}
 		}
@@ -518,7 +573,7 @@ func TestBranchCheckpointReclaimThroughVictimSelection(t *testing.T) {
 			}
 			return true
 		})
-		if !evictColdHistory([]*prefixCache{env.pc}, nil, preferred) || a.protected || len(a.children) != 2 {
+		if !evictColdHistory([]*prefixCache{env.pc}, nil, preferred, false) || a.protected || len(a.children) != 2 {
 			t.Fatalf("two-child protected node not reclaimed: protected=%v children=%d", a.protected, len(a.children))
 		}
 		assertShed(t, env, a)
@@ -536,7 +591,7 @@ func TestBranchCheckpointReclaimThroughVictimSelection(t *testing.T) {
 		env := newCheckpointTestEnv(t, 100)
 		a := buildBranchCheckpoint(t, env.pc)
 		a.lastUsed = time.Unix(0, 0) // oldest, yet protected
-		if _, victim, _ := oldestColdHistory([]*prefixCache{env.pc}, nil, nil); victim == nil || victim == a {
+		if _, victim, _ := oldestColdHistory([]*prefixCache{env.pc}, nil, nil, false); victim == nil || victim == a {
 			t.Fatal("protected node chosen ahead of equivalent ordinary history")
 		}
 	})
@@ -563,7 +618,7 @@ func TestOldestColdHistoryTieBreaks(t *testing.T) {
 			pc.advancePath(pc.root, []trieKey{6}, 1)
 
 			preferred := map[*trieNode]int{first: 1, want: 1}
-			if owner, victim, frontier := oldestColdHistory([]*prefixCache{pc}, nil, preferred); owner != pc || victim != want || frontier {
+			if owner, victim, frontier := oldestColdHistory([]*prefixCache{pc}, nil, preferred, true); owner != pc || victim != want || frontier {
 				t.Fatalf("victim = %p, want %p", victim, want)
 			}
 		})
@@ -656,7 +711,7 @@ func TestBranchCheckpointShedNodeKVStaysReclaimable(t *testing.T) {
 	a := buildBranchCheckpoint(t, pc)
 	checkpointCopyFreeMerge = func(cache.Cache, cache.Snapshot, cache.Snapshot) bool { return false }
 	for i := 0; i < 10 && a.protected; i++ {
-		if !evictColdHistory([]*prefixCache{pc}, nil, nil) {
+		if !evictColdHistory([]*prefixCache{pc}, nil, nil, false) {
 			break
 		}
 	}
@@ -666,7 +721,7 @@ func TestBranchCheckpointShedNodeKVStaysReclaimable(t *testing.T) {
 	// The next unrelated request moves the live frontier away.
 	simulateRequest(t, pc, seq(70, 75), []int32{80})
 	for i := 0; i < 10 && a.parent != nil; i++ {
-		if !evictColdHistory([]*prefixCache{pc}, nil, nil) {
+		if !evictColdHistory([]*prefixCache{pc}, nil, nil, true) {
 			break
 		}
 	}
@@ -836,7 +891,7 @@ func TestBranchCheckpointRealSnapshotAccounting(t *testing.T) {
 		// by f.held, so evicting it frees no physical bytes and must not be
 		// credited; reclaim continues to n[0], whose row it owns alone.
 		preferred := map[*trieNode]int{n[0]: 1}
-		owner, victim, frontier := oldestColdHistory(caches, nil, preferred)
+		owner, victim, frontier := oldestColdHistory(caches, nil, preferred, false)
 		if owner != pc || victim != n[1] || frontier || !victim.protected || victim.startOffset() != 4 {
 			t.Fatal("first victim should be the protected interior at offset 4")
 		}
@@ -848,7 +903,7 @@ func TestBranchCheckpointRealSnapshotAccounting(t *testing.T) {
 			t.Fatalf("first victim released %d logical bytes and %d physical bytes, want %d and 0", logical, physical, row)
 		}
 
-		owner, victim, frontier = oldestColdHistory(caches, nil, preferred)
+		owner, victim, frontier = oldestColdHistory(caches, nil, preferred, false)
 		if owner != pc || victim != n[0] || frontier {
 			t.Fatal("second victim should be the interior at offset 0")
 		}
@@ -876,7 +931,7 @@ func TestBranchCheckpointRealSnapshotAccounting(t *testing.T) {
 		latest := n[3].snapshots[1]
 		pending := pendingHistoryBytes(caches)
 		before, paged := int64(mlx.ActiveMemory()), pc.pagedOutBytes
-		credited := reclaimColdHistory(caches, nil, row, preferred)
+		credited := reclaimColdHistory(caches, nil, row, preferred, false)
 		released := before - int64(mlx.ActiveMemory())
 		if credited != released || credited != row || paged-pc.pagedOutBytes != 2*row {
 			t.Fatalf("credited=%d physical=%d logical=%d, want %d physical and %d logical",
@@ -1114,6 +1169,104 @@ func TestBranchCheckpointReplayLateRestoreFallback(t *testing.T) {
 	}
 }
 
+// Capture a branch checkpoint during prefill, then trim history on the timer.
+// The next lookup restores the checkpoint and consumes its guard.
+func TestBranchCheckpointSurvivesTimerRetentionUntilLookup(t *testing.T) {
+	const branchEnd, periodicEnd, terminalEnd, lookupMatch = 14999, 16383, 16502, 16497
+	for _, tc := range []struct {
+		name      string
+		idle      bool
+		shortfall bool
+	}{
+		{name: "timer_then_one_lookup"},
+		{name: "idle_frontier", idle: true},
+		{name: "hard_shortfall", shortfall: true},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			if !mlx.GPUIsAvailable() {
+				t.Skip("GPU allocator counters required")
+			}
+			kv, rec := cache.NewKVCache(), cache.NewRecurrentCache(4, 32, 2, 4, 8)
+			pc := newPrefixCache([]cache.Cache{kv, rec})
+			defer pc.close()
+			conv := seq(1, terminalEnd+1)
+			s := pc.begin(conv, nil)
+			s.pendingSnapshots = []pendingSnapshot{{offset: branchEnd, branch: true}}
+			s.schedulePrefillSnapshots([]int{periodicEnd, terminalEnd})
+			start := 0
+			for _, end := range []int{branchEnd, periodicEnd, terminalEnd} {
+				feedNativeCheckpoint(kv, rec, conv[start:end])
+				start = end
+			}
+			s.attachPrefillSnapshots()
+			checkpoints := protectedCheckpoints(pc)
+			if len(checkpoints) != 1 || checkpoints[0].endOffset != branchEnd {
+				t.Fatal("missing marked branch capture")
+			}
+			checkpoint := checkpoints[0]
+			row := checkpoint.snapshots[1]
+			rowBytes := int64(row.Size())
+			if rowBytes == 0 || !nodeExistsAtOffset(pc.root, periodicEnd) || !nodeExistsAtOffset(pc.root, terminalEnd) {
+				t.Fatal("fixture requires the marked, periodic and terminal captures")
+			}
+			caches := []*prefixCache{pc}
+			var idle []*prefixCache
+			if tc.idle {
+				idle = caches
+			}
+			trim := func() {
+				pending := pendingHistoryBytes(caches)
+				memory := discover.MemoryHeadroom{AvailableRAM: pending + idleCopyBytes(idle)}
+				// Each timer sample asks for two rows of headroom, as the old
+				// picker could supply by merging both interior checkpoints.
+				reserve := int64(mlx.CacheMemory()) + 2*rowBytes
+				if tc.shortfall {
+					mlx.ClearCache()
+					immediate := -2 * rowBytes
+					memory.FreeMemoryAboveTarget = &immediate
+					reserve = 0
+				}
+				trimHistory(caches, idle, nil, memory, reserve)
+			}
+			trim()
+			if nodeExistsAtOffset(pc.root, periodicEnd) {
+				t.Fatalf("timer did not evict the periodic row at %d", periodicEnd)
+			}
+			if tc.shortfall {
+				if nodeExistsAtOffset(pc.root, branchEnd) || checkpoint.protected {
+					t.Fatal("reported free-page shortfall did not release the marked row")
+				}
+				return
+			}
+			trim()
+			if !checkpoint.protected || checkpoint.endOffset != branchEnd || checkpoint.snapshots[1] != row {
+				t.Fatalf("timer dropped the guarded row at %d", branchEnd)
+			}
+			if tc.idle {
+				if pc.activePath[len(pc.activePath)-1] != checkpoint || pc.minCacheOffset() != terminalEnd {
+					t.Fatal("idle trim did not stop at the marked frontier below the live offset")
+				}
+				return
+			}
+			if got := lookupCheckpointAt(pc, conv, lookupMatch); got != branchEnd {
+				t.Fatalf("lookup matching %d restored %d, want %d", lookupMatch, got, branchEnd)
+			}
+			// Make the existing checkpoint interior again without another
+			// lookup or capture, so ordinary frontier protection cannot hide
+			// whether the one-lookup guard was consumed.
+			path, end := findBestMatch(pc.root, pc.key(effectiveKeyTokens(conv[:terminalEnd], nil)))
+			pc.switchToPath(path, end)
+			if pc.minCacheOffset() != terminalEnd {
+				t.Fatal("setup: failed to restore the terminal checkpoint")
+			}
+			trim()
+			if nodeExistsAtOffset(pc.root, branchEnd) || checkpoint.protected {
+				t.Fatal("one lookup did not make the interior row reclaimable")
+			}
+		})
+	}
+}
+
 // Evicting a KV-only node whose child is protected moves
 // the marker to the survivor and repairs the active path.
 func TestBranchCheckpointResidueEvictionMovesMarker(t *testing.T) {
@@ -1193,7 +1346,7 @@ func TestBranchCheckpointReclaimOnResidueHeavyTrie(t *testing.T) {
 	env := newCopyIncompatibleCheckpointEnv(t)
 	replayBranchCheckpoints(t, env, []int{4513, 6011, 7509, 9007})
 	pc := env.pc
-	mlxtest.Run(t, func(*mlxtest.T) { reclaimColdHistory([]*prefixCache{pc}, nil, 1<<40, nil) })
+	mlxtest.Run(t, func(*mlxtest.T) { reclaimColdHistory([]*prefixCache{pc}, nil, 1<<40, nil, false) })
 	if n := len(protectedCheckpoints(pc)); n != 0 {
 		t.Fatalf("protected node not reclaimed: %d", n)
 	}

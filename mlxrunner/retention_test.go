@@ -89,7 +89,7 @@ func TestPressureEvictionPreservesSharedPrefix(t *testing.T) {
 		simulateRequest(t, pc, hot, []int32{24, 25}, 5)
 		frontier := pc.activePath[len(pc.activePath)-1]
 		before := frontier.endOffset
-		for evictColdHistory([]*prefixCache{pc}, nil, nil) {
+		for evictColdHistory([]*prefixCache{pc}, nil, nil, true) {
 			checkTrieInvariants(t, pc.root)
 		}
 		if pc.activePath[len(pc.activePath)-1] != frontier || frontier.endOffset != before {
@@ -114,10 +114,10 @@ func TestPressureEvictionCanReleaseIdleFrontier(t *testing.T) {
 		pc := env.pc
 		prompt := []int32{1, 2, 3, 4, 5, 6, 7, 8}
 		simulateRequest(t, pc, prompt, []int32{9, 10}, 5)
-		if evictColdHistory([]*prefixCache{pc}, nil, nil) {
+		if evictColdHistory([]*prefixCache{pc}, nil, nil, true) {
 			t.Fatal("a busy frontier must not be evicted")
 		}
-		if !evictColdHistory([]*prefixCache{pc}, []*prefixCache{pc}, nil) {
+		if !evictColdHistory([]*prefixCache{pc}, []*prefixCache{pc}, nil, true) {
 			t.Fatal("an idle frontier should yield to pressure")
 		}
 		frontier := pc.activePath[len(pc.activePath)-1]
@@ -130,7 +130,7 @@ func TestPressureEvictionCanReleaseIdleFrontier(t *testing.T) {
 			t.Fatal("remaining prefix is no longer reusable")
 		}
 		env.assertAllTokens(t, "retained prefix", prompt[:frontier.endOffset])
-		for evictColdHistory([]*prefixCache{pc}, []*prefixCache{pc}, nil) {
+		for evictColdHistory([]*prefixCache{pc}, []*prefixCache{pc}, nil, true) {
 		}
 		if pc.minCacheOffset() != 0 || pc.pagedOutBytes != 0 || len(pc.root.children) != 0 {
 			t.Fatal("empty idle history retained live state")
@@ -150,14 +150,58 @@ func TestPressureEvictionOrdersColdLeavesAcrossSlots(t *testing.T) {
 		simulateRequest(t, env.pc, []int32{1, 2, 3}, []int32{4})
 		simulateRequest(t, env.pc, []int32{8, 9, 10}, []int32{11})
 	}
-	old.pc.root.children[0].lastUsed = time.Unix(1, 0)
-	recent.pc.root.children[0].lastUsed = time.Unix(2, 0)
-	if !evictColdHistory([]*prefixCache{recent.pc, old.pc}, nil, nil) {
-		t.Fatal("no cold history evicted")
+	first, second := old.pc.root.children[0], recent.pc.root.children[0]
+	oldFrontier := old.pc.root.children[1]
+	recentChildren := slices.Clone(recent.pc.root.children)
+	first.lastUsed = time.Unix(1, 0)
+	second.lastUsed = time.Unix(2, 0)
+	caches := []*prefixCache{recent.pc, old.pc}
+	if !evictColdHistory(caches, nil, nil, true) || first.parent != nil ||
+		!slices.Equal(old.pc.root.children, []*trieNode{oldFrontier}) || !slices.Equal(recent.pc.root.children, recentChildren) {
+		t.Fatal("first eviction should remove only the oldest leaf and leave both children in the other slot")
 	}
-	if len(old.pc.root.children) != 1 || len(recent.pc.root.children) != 2 {
-		t.Fatal("eviction did not select the oldest leaf across slots")
+	if !evictColdHistory(caches, nil, nil, true) || second.parent != nil {
+		t.Fatal("second eviction should remove the next oldest leaf across slots")
 	}
+}
+
+func TestPressureEvictionOrdersColdLeavesBesideGuardedSlot(t *testing.T) {
+	guarded, checkpoint := newGuardedBranchCheckpoint(t)
+	other := newTransformerEnv().pc
+	defer other.close()
+	simulateRequest(t, other, seq(1, 3), []int32{10})
+	simulateRequest(t, other, seq(4, 6), []int32{11})
+	simulateRequest(t, other, seq(7, 9), []int32{12})
+	first := rootChildStartingWith(t, other, 4)
+	second := rootChildStartingWith(t, other, 1)
+	first.lastUsed = time.Unix(1, 0)
+	second.lastUsed = time.Unix(2, 0)
+	caches := []*prefixCache{guarded, other}
+	if !evictColdHistory(caches, nil, nil, true) || first.parent != nil || second.parent != other.root {
+		t.Fatal("first eviction should remove only the oldest leaf in the other slot")
+	}
+	if !evictColdHistory(caches, nil, nil, true) || second.parent != nil || len(other.root.children) != 1 {
+		t.Fatal("second eviction should remove the remaining cold leaf in the other slot")
+	}
+	if evictColdHistory(caches, nil, nil, true) || !guarded.guardsCheckpoint(checkpoint) {
+		t.Fatal("retention should stop at the guarded checkpoint and busy frontiers")
+	}
+}
+
+func TestMemoryObservationFailureEvictsGuardedBranchCheckpoint(t *testing.T) {
+	pc, checkpoint := newGuardedBranchCheckpoint(t)
+	branchEnd, rowBytes := checkpoint.endOffset, checkpoint.snapshotBytes()
+	// Set the fallback budget to one fake row without allocating other slots.
+	s := &batchScheduler{r: &Runner{parallel: int(maxPagedOutBytes / rowBytes)}}
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		s.trimSnapshotsAfterObservationFailure([]*prefixCache{pc}, nil, -1)
+		if s.r.snapshotLimitBytes != rowBytes || pc.limitBytes != rowBytes || pc.pagedOutBytes != rowBytes {
+			t.Fatal("memory-observation failure did not enforce the per-slot snapshot budget")
+		}
+		if checkpoint.protected || nodeExistsAtOffset(pc.root, branchEnd) {
+			t.Fatal("memory-observation failure did not evict the guarded checkpoint")
+		}
+	})
 }
 
 func TestRetainedHistoryPressureReleasesLazyBacking(t *testing.T) {
@@ -242,7 +286,7 @@ func TestCompletedSlowReaderSurvivesHistoryEviction(t *testing.T) {
 	if scheduler.step() {
 		t.Fatal("full reader buffer unexpectedly advanced")
 	}
-	if slot.activeCache() != nil || !evictColdHistory([]*prefixCache{env.pc}, []*prefixCache{env.pc}, nil) {
+	if slot.activeCache() != nil || !evictColdHistory([]*prefixCache{env.pc}, []*prefixCache{env.pc}, nil, true) {
 		t.Fatal("completed slow reader pinned its history")
 	}
 	if first := <-responses; first.Content != "first" {
@@ -453,7 +497,7 @@ func TestPressureNeverMergesFrontierPastPendingCapture(t *testing.T) {
 		frontier := c.activePath[len(c.activePath)-1]
 		frontier.lastUsed = time.Time{} // Eligible first if the frontier guard is removed.
 		session.schedulePrefillSnapshots([]int{6, 8})
-		if !evictColdHistory([]*prefixCache{c}, nil, nil) {
+		if !evictColdHistory([]*prefixCache{c}, nil, nil, true) {
 			t.Fatal("old inactive history was not eligible")
 		}
 		if frontier.endOffset != 4 || c.activePath[len(c.activePath)-1] != frontier {
@@ -480,10 +524,10 @@ func TestCompressionReclaimsOwnedHistory(t *testing.T) {
 		defer c.close()
 		frontier := c.activePath[len(c.activePath)-1]
 		old := c.activePath[1].snapshotBytes()
-		if got := reclaimColdHistory([]*prefixCache{c}, nil, 0, nil); got != 0 || len(c.activePath) != 4 {
+		if got := reclaimColdHistory([]*prefixCache{c}, nil, 0, nil, true); got != 0 || len(c.activePath) != 4 {
 			t.Fatal("unchanged compressor triggered reclamation")
 		}
-		if got := reclaimColdHistory([]*prefixCache{c}, nil, old, nil); got < old {
+		if got := reclaimColdHistory([]*prefixCache{c}, nil, old, nil, true); got < old {
 			t.Fatalf("owned bytes released = %d, want at least %d", got, old)
 		}
 		if c.activePath[len(c.activePath)-1] != frontier {
@@ -529,7 +573,7 @@ func TestAdmissionPrefersMatchingHistory(t *testing.T) {
 		s := &batchScheduler{slots: []*batchSlot{{cache: pc}}}
 		preferred := s.matchingHistory(request{Tokens: incoming}, 0)
 		before, matched := findBestMatch(pc.root, pc.key(effectiveKeyTokens(incoming, nil)))
-		if !evictColdHistory([]*prefixCache{pc}, []*prefixCache{pc}, preferred) {
+		if !evictColdHistory([]*prefixCache{pc}, []*prefixCache{pc}, preferred, true) {
 			t.Fatal("did not reclaim unrelated history")
 		}
 		after, remaining := findBestMatch(pc.root, pc.key(effectiveKeyTokens(incoming, nil)))
@@ -566,7 +610,7 @@ func TestAdmissionPrefersPeerHistory(t *testing.T) {
 			preferred := s.matchingHistory(req, 1)
 			// The donor is older, but the unrelated idle frontier should go first.
 			caches := []*prefixCache{donor.pc, idle.pc}
-			if !evictColdHistory(caches, caches, preferred) || idle.pc.minCacheOffset() != 0 {
+			if !evictColdHistory(caches, caches, preferred, true) || idle.pc.minCacheOffset() != 0 {
 				t.Fatal("did not evict the unrelated idle frontier")
 			}
 			var session *cacheSession
@@ -581,7 +625,7 @@ func TestAdmissionPrefersPeerHistory(t *testing.T) {
 			idle.assertAllTokens(t, "peer history", incoming[:4])
 			session.close()
 			// Preference must not become an exemption from severe pressure.
-			for evictColdHistory(caches, caches, preferred) {
+			for evictColdHistory(caches, caches, preferred, true) {
 			}
 			if donor.pc.minCacheOffset() != 0 || idle.pc.minCacheOffset() != 0 {
 				t.Fatal("incoming prefix prevented pressure reclamation")
@@ -634,7 +678,7 @@ func TestAdmissionDoesNotPreferUnrestorablePeerMatch(t *testing.T) {
 					}
 					preferred := s.matchingHistory(req, destination)
 					caches := []*prefixCache{donor.pc, local.pc}
-					if !evictColdHistory(caches, caches, preferred) {
+					if !evictColdHistory(caches, caches, preferred, true) {
 						t.Fatal("no idle history was evicted")
 					}
 					var session *cacheSession
@@ -771,13 +815,13 @@ func TestCompressionPreservesIdleFrontier(t *testing.T) {
 			preferred[n] = 12
 		}
 		caches := []*prefixCache{incoming, unrelated}
-		if freed := reclaimColdHistory(caches, caches, 1, preferred); freed != 0 {
+		if freed := reclaimColdHistory(caches, caches, 1, preferred, true); freed != 0 {
 			t.Fatalf("compression reclaimed %d bytes past the idle frontier", freed)
 		}
 		if !slices.Equal(before, incoming.activePath) || unrelated.minCacheOffset() == 0 {
 			t.Fatal("compression discarded the frontier or skipped it to evict incoming history")
 		}
-		if freed := reclaimColdHistory([]*prefixCache{unrelated}, []*prefixCache{unrelated}, 1, nil); freed != 0 {
+		if freed := reclaimColdHistory([]*prefixCache{unrelated}, []*prefixCache{unrelated}, 1, nil, true); freed != 0 {
 			t.Fatalf("idle compression check reclaimed the last restore point: %d bytes", freed)
 		}
 		memory := discover.MemoryHeadroom{AvailableRAM: pendingHistoryBytes(caches) + idleCopyBytes(caches)}
